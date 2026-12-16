@@ -58,8 +58,23 @@ jobs:
             -p:PublishAot=true `
             -o $publishDir
 
+      - name: Verify single static executable (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $publishDir = Join-Path $env:GITHUB_WORKSPACE "artifacts/publish-${{ matrix.name }}"
+          $exe = Join-Path $publishDir "Pyrite.exe"
+          if (-not (Test-Path $exe)) { throw "Pyrite.exe was not published." }
+          # Statically linked Skia, HarfBuzz and ANGLE leave no native DLLs next to the executable.
+          $unexpected = Get-ChildItem $publishDir -File | Where-Object { $_.Name -notin @("Pyrite.exe", "Pyrite.pdb") }
+          if ($unexpected) { throw "Unexpected files in the publish output: $($unexpected.Name -join ', ')" }
+          $single = Join-Path $env:GITHUB_WORKSPACE "artifacts/pyrite-${{ matrix.name }}"
+          New-Item -ItemType Directory -Force $single | Out-Null
+          Copy-Item $exe $single
+          Get-ChildItem $single | Format-Table Name, Length
+
       - name: Compress publish output (hosted)
-        if: ${{ !matrix.archlinux }}
+        if: ${{ !matrix.archlinux && runner.os != 'Windows' }}
         shell: pwsh
         run: |
           $artifactRoot = Join-Path $env:GITHUB_WORKSPACE "artifacts"
@@ -97,7 +112,16 @@ jobs:
               zip -r "pyrite-archlinux-x64.zip" "publish-archlinux-x64"
             '
 
+      - name: Upload artifact (Windows single executable)
+        if: ${{ runner.os == 'Windows' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pyrite-${{ matrix.name }}
+          path: artifacts/pyrite-${{ matrix.name }}/Pyrite.exe
+          if-no-files-found: error
+
       - name: Upload artifact
+        if: ${{ runner.os != 'Windows' }}
         uses: actions/upload-artifact@v4
         with:
           name: pyrite-${{ matrix.name }}
