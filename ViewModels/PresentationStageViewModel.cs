@@ -519,11 +519,11 @@ public sealed class PresentationStageViewModel : ViewModelBase
                     _medalByTeamId.TryAdd(teamId, medalId);
         }
 
-        // The top three finishers (champion, runner-up, third place) are presented individually
-        // rather than inside a medal batch.
+        // The top three medal recipients are presented individually rather than inside a
+        // medal batch. Non-medal teams (such as starred teams) must not occupy these places.
         var rank = 1;
         foreach (var team in contestState.LeaderboardFinalized
-                     .Where(team => presentedTeamIds.Contains(team.TeamId))
+                     .Where(team => _medalByTeamId.ContainsKey(team.TeamId))
                      .Take(3))
             _topThreeRanks[team.TeamId] = rank++;
 
@@ -589,7 +589,7 @@ public sealed class PresentationStageViewModel : ViewModelBase
 
             _contestState.Teams.TryGetValue(teamId, out var team);
             var teamName = !string.IsNullOrWhiteSpace(team?.DisplayName) ? team.DisplayName : row.TeamName;
-            var photoPath = BuildTeamPhotoPath(teamId, useFallback: false);
+            var photoPath = BuildTeamPhotoPath(teamId);
             var photo = photoPath is null ? null : LoadBitmapDecodedToWidth(photoPath, BatchTeamPhotoDecodeWidth);
             teams.Add(new BatchAwardTeamViewModel(teamName, row.TeamLogoImage, photo));
         }
@@ -892,7 +892,7 @@ public sealed class PresentationStageViewModel : ViewModelBase
         return builder.ToString().TrimEnd();
     }
 
-    private string? BuildTeamPhotoPath(string teamId, bool useFallback = true)
+    private string? BuildTeamPhotoPath(string teamId)
     {
         var teamPhotoExtension = _loadedConfig.Presentation.TeamPhotoExtension?.Trim().TrimStart('.');
         if (!string.IsNullOrWhiteSpace(_dataPath) &&
@@ -905,9 +905,6 @@ public sealed class PresentationStageViewModel : ViewModelBase
                 return primaryPath;
             }
         }
-
-        if (!useFallback)
-            return null;
 
         var fallbackPath = _loadedConfig.Presentation.TeamPhotoFallbackPath;
         if (string.IsNullOrWhiteSpace(fallbackPath))
