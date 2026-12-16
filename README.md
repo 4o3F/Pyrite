@@ -86,21 +86,12 @@ Main logic is shown as following state machine.
 
 ### Windows Native AOT static linking
 
-For a fully static Windows AOT build, first place the required static libraries inside the `Native` directory:
+Windows AOT publishes link SkiaSharp, HarfBuzz and ANGLE statically, so the output is a single `Pyrite.exe` without `libSkiaSharp.dll`, `libHarfBuzzSharp.dll` or `av_libglesv2.dll`. The static libraries come from NuGet and are restored automatically on Windows; nothing needs to be placed in the repository:
 
-* [https://github.com/2ndlab/ANGLE.Static](https://github.com/2ndlab/ANGLE.Static)
-* [https://github.com/2ndlab/SkiaSharp.Static](https://github.com/2ndlab/SkiaSharp.Static)
+* `2ndLAB.SkiaSharp.Static` `3.119.0-10.0.26100.0-1.1c7d845` ([2ndlab/SkiaSharp.Static](https://github.com/2ndlab/SkiaSharp.Static)), matching the SkiaSharp 3.x and HarfBuzzSharp 8.x native APIs used by Avalonia 12.
+* `2ndLAB.ANGLE.Static` `7151.0.0-10.0.26100.0-1.79e529b` ([2ndlab/ANGLE.Static](https://github.com/2ndlab/ANGLE.Static)).
 
-The expected files are:
-
-```text
-Native\libHarfBuzzSharp.lib
-Native\skia.lib
-Native\SkiaSharp.lib
-Native\av_libglesv2.lib
-```
-
-Then uncomment the `ItemGroup` labeled `ImportLib` in `Pyrite.csproj` so the AOT publish can link these libraries through `DirectPInvoke` / `NativeLibrary`.
+Do not use the 2.88.9 builds of these libraries; they were built for Avalonia 11 and lack native entry points that Avalonia 12 requires. Static linking is enabled by default when building on Windows. Pass `-p:StaticNativeLink=false` to publish with the dynamic libraries next to the executable instead. Publishing requires the Visual Studio C++ build tools (the "Desktop development with C++" workload), as for any Native AOT build.
 
 From a Windows PowerShell terminal, run:
 
@@ -114,4 +105,4 @@ To publish into a fixed output directory, run:
 dotnet publish .\Pyrite.csproj -c Release -r win-x64 -p:PublishAot=true --self-contained true -o .\out\win-x64-aot
 ```
 
-`Pyrite.csproj` already sets `PublishAot` to `true`, but keeping `-p:PublishAot=true` in the command makes the release intent explicit. The published executable will be under the selected output directory, or under `bin\Release\net10.0\win-x64\publish` when `-o` is not specified.
+`Pyrite.csproj` already sets `PublishAot` to `true`, but keeping `-p:PublishAot=true` in the command makes the release intent explicit. The published executable will be under the selected output directory, or under `bin\Release\net10.0\win-x64\publish` when `-o` is not specified. The publish directory contains only `Pyrite.exe` and its debug symbols `Pyrite.pdb`; only `Pyrite.exe` needs to be distributed.

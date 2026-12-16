@@ -13,7 +13,6 @@
 
 	<ItemGroup>
 		<Folder Include="Models\" />
-		<Folder Include="Native\" />
 	</ItemGroup>
 
 	<ItemGroup>
@@ -34,16 +33,31 @@
 		<PackageReference Include="HotAvalonia" Version="3.1.5" PrivateAssets="All" Publish="True" />
 	</ItemGroup>
 
-	<!-- Remove comment for AOT publish
-	<ItemGroup Label="ImportLib">
-		<DirectPInvoke Include="libHarfBuzzSharp" />
-		<NativeLibrary Include="Native\libHarfBuzzSharp.lib" Condition="$(RuntimeIdentifier.StartsWith('win'))" />
-		<DirectPInvoke Include="libSkiaSharp" />
-		<NativeLibrary Include="Native\skia.lib" Condition="$(RuntimeIdentifier.StartsWith('win'))" />
-		<NativeLibrary Include="Native\SkiaSharp.lib" Condition="$(RuntimeIdentifier.StartsWith('win'))" />
-		<DirectPInvoke Include="av_libglesv2" />
-		<NativeLibrary Include="Native\av_libglesv2.lib" Condition="$(RuntimeIdentifier.StartsWith('win'))" />
+	<!-- Windows Native AOT: link Skia, HarfBuzz and ANGLE statically so the publish output is a single executable. -->
+	<PropertyGroup Condition="'$(StaticNativeLink)' == '' and $([MSBuild]::IsOSPlatform('Windows'))">
+		<StaticNativeLink>true</StaticNativeLink>
+	</PropertyGroup>
+
+	<ItemGroup Condition="'$(StaticNativeLink)' == 'true'">
+		<PackageReference Include="2ndLAB.SkiaSharp.Static" Version="3.119.0-10.0.26100.0-1.1c7d845" PrivateAssets="All" />
+		<PackageReference Include="2ndLAB.ANGLE.Static" Version="7151.0.0-10.0.26100.0-1.79e529b" PrivateAssets="All" />
 	</ItemGroup>
-	-->
+
+	<ItemGroup Condition="'$(StaticNativeLink)' == 'true' and '$(PublishAot)' == 'true' and $(RuntimeIdentifier.StartsWith('win'))">
+		<DirectPInvoke Include="libHarfBuzzSharp" />
+		<DirectPInvoke Include="libSkiaSharp" />
+		<DirectPInvoke Include="av_libglesv2" />
+		<LinkerArg Include="d3d9.lib;dxguid.lib;dxgi.lib;d3d12.lib;d3dcompiler.lib" />
+		<LinkerArg Include="Gdi32.lib;User32.lib;Ole32.lib;USP10.lib;fontsub.lib;synchronization.lib" />
+	</ItemGroup>
+
+	<!-- The NuGet native assets still ship the dynamic libraries; they are linked into the executable instead. -->
+	<Target Name="RemoveStaticallyLinkedNativeLibraries" AfterTargets="ComputeResolvedFilesToPublishList"
+			Condition="'$(StaticNativeLink)' == 'true' and '$(PublishAot)' == 'true' and $(RuntimeIdentifier.StartsWith('win'))">
+		<ItemGroup>
+			<ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+					Condition="'%(Filename)' == 'libSkiaSharp' or '%(Filename)' == 'libHarfBuzzSharp' or '%(Filename)' == 'av_libglesv2'" />
+		</ItemGroup>
+	</Target>
 
 </Project>
