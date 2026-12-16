@@ -8,10 +8,12 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Pyrite.ViewModels;
 
-public sealed class PresentationStageViewModel : ViewModelBase
+public sealed class PresentationStageViewModel : ViewModelBase, IDisposable
 {
     private const int AwardBackgroundDecodeFallbackWidth = 1920;
     private const int AwardBackgroundDecodeMinWidth = 1280;
@@ -20,6 +22,8 @@ public sealed class PresentationStageViewModel : ViewModelBase
     private const int ScoreboardLogoDecodeWidth = 96;
     private const int AwardAffiliationLogoDecodeWidth = 256;
     private const int BatchTeamPhotoDecodeWidth = 384;
+    private const int IndividualAwardLookahead = 3;
+    private const int BatchPhotoLookahead = 16;
     private const int MaxLogoCacheItems = 512;
     private const long MaxLogoCacheApproxBytes = 64L * 1024 * 1024;
 
@@ -31,6 +35,8 @@ public sealed class PresentationStageViewModel : ViewModelBase
 
     private ContestState? _contestState;
     private readonly BoundedBitmapCache _logoCache = new(MaxLogoCacheItems, MaxLogoCacheApproxBytes);
+    private readonly AwardImagePreloader _awardImages = new();
+    private readonly List<TeamStatus> _upcomingAwards = [];
     private Bitmap? _awardAffiliationLogoImage;
     private Bitmap? _awardBackgroundImage;
     private string _awardTeamName = string.Empty;
@@ -155,7 +161,12 @@ public sealed class PresentationStageViewModel : ViewModelBase
     public Bitmap? AwardAffiliationLogoImage
     {
         get => _awardAffiliationLogoImage;
-        private set => SetProperty(ref _awardAffiliationLogoImage, value);
+        private set
+        {
+            var previous = _awardAffiliationLogoImage;
+            if (SetProperty(ref _awardAffiliationLogoImage, value))
+                previous?.Dispose();
+        }
     }
     public string AwardTeamName
     {
@@ -242,10 +253,15 @@ public sealed class PresentationStageViewModel : ViewModelBase
         InitializePresentationRows(contestState);
         InitializeMedalBatchTracking(contestState);
         var presentedTeamIds = PreFreezeRows.Select(row => row.TeamId).ToHashSet(StringComparer.Ordinal);
-        _lastMedalRowIndex = contestState.LeaderboardFinalized
+        var finalRows = contestState.LeaderboardFinalized
             .Where(team => presentedTeamIds.Contains(team.TeamId))
-            .ToList()
-            .FindLastIndex(team => _medalByTeamId.ContainsKey(team.TeamId));
+            .ToList();
+        _lastMedalRowIndex = finalRows.FindLastIndex(team => _medalByTeamId.ContainsKey(team.TeamId));
+        _upcomingAwards.Clear();
+        var firstRank = config.Presentation.SkipNoMedal ? _lastMedalRowIndex : finalRows.Count - 1;
+        for (var i = firstRank; i >= 0; i--)
+            if (HasAwards(finalRows[i].TeamId))
+                _upcomingAwards.Add(finalRows[i]);
         _pendingResortSolvedTeamId = null;
         MoveUpAnimationRequest = null;
         // Leave the frozen rows untouched and unselected until the opening browse finishes.
@@ -269,6 +285,7 @@ public sealed class PresentationStageViewModel : ViewModelBase
             return;
 
         IsStarted = true;
+        PreloadUpcomingAwards();
         RevealCommand.NotifyCanExecuteChanged();
         MoveUpCommand.NotifyCanExecuteChanged();
         RefreshSessionStatus();
@@ -290,6 +307,7 @@ public sealed class PresentationStageViewModel : ViewModelBase
 
     public void Stop()
     {
+        _awardImages.Cancel();
         IsAutoAdvanceBatchActive = false;
         IsStarted = false;
         StartupPhase = PresentationStartupPhase.Inactive;
@@ -300,6 +318,16 @@ public sealed class PresentationStageViewModel : ViewModelBase
         RefreshSessionStatus();
     }
 
+    public void Dispose()
+    {
+        Stop();
+        HideAwardOverlay();
+        _upcomingAwards.Clear();
+        PreFreezeRows.Clear();
+        _logoCache.Clear();
+        IsInitialized = false;
+    }
+
     public void UpdateViewport(double width, double height)
     {
         if (width <= 0 || height <= 0)
@@ -307,8 +335,11 @@ public sealed class PresentationStageViewModel : ViewModelBase
             return;
         }
 
+        var previousDecodeWidth = CalculateAwardBackgroundDecodeWidth();
         _viewportWidth = width;
         _viewportHeight = height;
+        if (IsStarted && previousDecodeWidth != CalculateAwardBackgroundDecodeWidth())
+            PreloadUpcomingAwards();
         RefreshSessionStatus();
     }
 
@@ -590,13 +621,16 @@ public sealed class PresentationStageViewModel : ViewModelBase
             _contestState.Teams.TryGetValue(teamId, out var team);
             var teamName = !string.IsNullOrWhiteSpace(team?.DisplayName) ? team.DisplayName : row.TeamName;
             var photoPath = BuildTeamPhotoPath(teamId);
-            var photo = photoPath is null ? null : LoadBitmapDecodedToWidth(photoPath, BatchTeamPhotoDecodeWidth);
+            var photo = _awardImages.Take(teamId, photoPath, BatchTeamPhotoDecodeWidth);
             teams.Add(new BatchAwardTeamViewModel(teamName, row.TeamLogoImage, photo));
         }
 
         if (teams.Count > 0)
+        {
             BatchAward = new BatchAwardViewModel(teams, _loadedConfig.Presentation.BatchNameScrollCycleSeconds,
                 _loadedConfig.Presentation.BatchNameWidthRatio);
+            PreloadUpcomingAwards();
+        }
     }
 
     private void ClearBatchAward()
@@ -807,11 +841,13 @@ public sealed class PresentationStageViewModel : ViewModelBase
 
         AwardTeamName = teamName ?? teamId;
         AwardText = BuildAwardText(teamId);
-        SetAwardBackgroundImage(LoadAwardBackgroundImage(BuildTeamPhotoPath(teamId)));
-        AwardAffiliationLogoImage = LoadLogoImage(BuildAffiliationLogoPath(teamAffiliation), AwardAffiliationLogoDecodeWidth);
+        SetAwardBackgroundImage(_awardImages.Take(teamId, BuildTeamPhotoPath(teamId), CalculateAwardBackgroundDecodeWidth()));
+        AwardAffiliationLogoImage = _awardImages.Take(teamId, BuildAffiliationLogoPath(teamAffiliation), AwardAffiliationLogoDecodeWidth);
         IsAwardOverlayVisible = true;
         Trace.WriteLine(
             $"[PresentationStageVM] AwardOverlayShow: teamId={teamId}, teamName={AwardTeamName}, hasPhoto={AwardBackgroundImage is not null}, hasAffiliationLogo={AwardAffiliationLogoImage is not null}");
+        _upcomingAwards.RemoveAll(team => team.TeamId == teamId);
+        PreloadUpcomingAwards();
     }
 
     private void HideAwardOverlay()
@@ -958,24 +994,39 @@ public sealed class PresentationStageViewModel : ViewModelBase
         return Math.Clamp(scaledWidth, AwardBackgroundDecodeMinWidth, AwardBackgroundDecodeMaxWidth);
     }
 
-    private Bitmap? LoadAwardBackgroundImage(string? path)
+    private void PreloadUpcomingAwards()
     {
-        if (string.IsNullOrWhiteSpace(path))
+        var requests = new List<AwardImageKey>();
+        var width = CalculateAwardBackgroundDecodeWidth();
+        foreach (var team in _upcomingAwards.Take(IndividualAwardLookahead))
         {
-            return null;
+            if (BuildTeamPhotoPath(team.TeamId) is { } photo)
+                requests.Add(new AwardImageKey(team.TeamId, photo, width));
+            if (BuildAffiliationLogoPath(team.TeamAffiliation) is { } logo)
+                requests.Add(new AwardImageKey(team.TeamId, logo, AwardAffiliationLogoDecodeWidth));
         }
 
-        return LoadBitmapDecodedToWidth(path, CalculateAwardBackgroundDecodeWidth());
+        if (IsBatchAwardPageEnabled)
+        {
+            var batch = _upcomingAwards.Select(team => team.TeamId).Where(_batchTeamIds.Contains);
+            if (!IsBatchAwardVisible)
+                batch = _currentBatchTeamIds.Concat(batch);
+
+            foreach (var teamId in batch.Take(BatchPhotoLookahead))
+            {
+                if (BuildTeamPhotoPath(teamId) is { } photo)
+                    requests.Add(new AwardImageKey(teamId, photo, BatchTeamPhotoDecodeWidth));
+                if (_medalBatchEndTeamIds.Contains(teamId))
+                    break;
+            }
+        }
+
+        _awardImages.Update(requests);
     }
 
     private Bitmap? LoadPinnedLogo(string? path, int decodeWidth)
     {
         return _logoCache.GetOrAdd(path, decodeWidth, pin: true, LoadBitmapDecodedToWidth);
-    }
-
-    private Bitmap? LoadLogoImage(string? path, int decodeWidth)
-    {
-        return _logoCache.GetOrAdd(path, decodeWidth, pin: false, LoadBitmapDecodedToWidth);
     }
 
     private void SetAwardBackgroundImage(Bitmap? newImage)
@@ -1126,6 +1177,109 @@ public sealed class PresentationStageViewModel : ViewModelBase
         };
     }
 
+    private readonly record struct AwardImageKey(string TeamId, string Path, int Width);
+
+    private sealed class AwardImagePreloader
+    {
+        private const long MaxBytes = 64L * 1024 * 1024;
+        private readonly object _gate = new();
+        private readonly Dictionary<AwardImageKey, Bitmap> _ready = [];
+        private List<AwardImageKey> _pending = [];
+        private AwardImageKey? _decoding;
+        private bool _running;
+        private long _readyBytes;
+
+        internal void Update(List<AwardImageKey> requests)
+        {
+            lock (_gate)
+            {
+                foreach (var (key, bitmap) in _ready)
+                {
+                    if (requests.Contains(key))
+                        continue;
+
+                    _ready.Remove(key);
+                    _readyBytes -= BoundedBitmapCache.EstimateApproxBytes(bitmap);
+                    bitmap.Dispose();
+                }
+
+                if (_decoding is { } current && !requests.Contains(current))
+                    _decoding = null;
+
+                _pending = requests.Where(key => !_ready.ContainsKey(key)).Distinct().ToList();
+                if (_running || _pending.Count == 0)
+                    return;
+
+                _running = true;
+                _ = Task.Run(DecodePending);
+            }
+        }
+
+        internal void Cancel() => Update([]);
+
+        internal Bitmap? Take(string teamId, string? path, int width)
+        {
+            if (path is null)
+                return null;
+
+            var key = new AwardImageKey(teamId, path, width);
+            lock (_gate)
+            {
+                while (_decoding == key)
+                    Monitor.Wait(_gate);
+
+                if (_ready.Remove(key, out var bitmap))
+                {
+                    _readyBytes -= BoundedBitmapCache.EstimateApproxBytes(bitmap);
+                    return bitmap;
+                }
+
+                _pending.Remove(key);
+            }
+
+            return LoadBitmapDecodedToWidth(path, width);
+        }
+
+        private void DecodePending()
+        {
+            while (true)
+            {
+                AwardImageKey key;
+                lock (_gate)
+                {
+                    if (_pending.Count == 0)
+                    {
+                        _running = false;
+                        return;
+                    }
+
+                    key = _pending[0];
+                    _decoding = key;
+                }
+
+                var bitmap = LoadBitmapDecodedToWidth(key.Path, key.Width);
+                var bytes = bitmap is null ? 0 : BoundedBitmapCache.EstimateApproxBytes(bitmap);
+                lock (_gate)
+                {
+                    if (_decoding == key)
+                    {
+                        _pending.Remove(key);
+                        if (bitmap is not null && bytes <= MaxBytes - _readyBytes)
+                        {
+                            _ready.Add(key, bitmap);
+                            _readyBytes += bytes;
+                            bitmap = null;
+                        }
+                    }
+
+                    _decoding = null;
+                    Monitor.PulseAll(_gate);
+                }
+                bitmap?.Dispose();
+            }
+        }
+    }
+
     private sealed class BoundedBitmapCache
     {
         private readonly int _maxItems;
@@ -1221,7 +1375,7 @@ public sealed class PresentationStageViewModel : ViewModelBase
             entry.Bitmap.Dispose();
         }
 
-        private static long EstimateApproxBytes(Bitmap bitmap)
+        internal static long EstimateApproxBytes(Bitmap bitmap)
         {
             var pixelSize = bitmap.PixelSize;
             return Math.Max(1L, (long)pixelSize.Width * pixelSize.Height * 4);
