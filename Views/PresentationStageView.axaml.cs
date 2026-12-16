@@ -67,6 +67,7 @@ public partial class PresentationStageView : UserControl
             RequestFocusedRowAnchor();
         };
         ScoreboardList.LayoutUpdated += (_, _) => TryStartIntroScroll();
+        ScoreboardList.ContainerPrepared += OnContainerPrepared;
         ScoreboardList.ContainerClearing += OnContainerClearing;
     }
 
@@ -681,6 +682,18 @@ public partial class PresentationStageView : UserControl
         }, duration, DispatcherPriority.Render);
     }
 
+    private void OnContainerPrepared(object? sender, ContainerPreparedEventArgs e)
+    {
+        if (e.Container.DataContext is not PreFreezeScoreboardRowViewModel team)
+            return;
+
+        foreach (var flight in _activeMoveUpAnimations)
+        {
+            if (flight.TeamId == team.TeamId)
+                flight.HideRow(e.Container);
+        }
+    }
+
     private void OnContainerClearing(object? sender, ContainerClearingEventArgs e)
     {
         if (_shiftingRows.Remove(e.Container, out var visual))
@@ -788,8 +801,8 @@ public partial class PresentationStageView : UserControl
                 destinationY = rowTopInOverlay.Value.Y;
                 destinationX = rowTopInOverlay.Value.X;
                 destinationVisible =
-                    rowTopInViewport.Value.Y >= 0 &&
-                    rowTopInViewport.Value.Y + rowHeight <= scrollViewer.Viewport.Height;
+                    rowTopInViewport.Value.Y < scrollViewer.Viewport.Height &&
+                    rowTopInViewport.Value.Y + rowHeight > 0;
             }
             else
             {
@@ -833,7 +846,7 @@ public partial class PresentationStageView : UserControl
             $"rowW={rowWidth:F2}, rowH={rowHeight:F2}.");
 
         RenderTargetBitmap? snapshot = null;
-        if (teamContainer is not null)
+        if (teamContainer is { Opacity: > 0 })
         {
             snapshot = CreateRowSnapshot(teamContainer, rowWidth, rowHeight);
             Trace.WriteLine($"[MoveUpAnim] Snapshot from live container success={snapshot is not null}.");
@@ -881,14 +894,9 @@ public partial class PresentationStageView : UserControl
         Canvas.SetLeft(ghost, destinationX);
         Canvas.SetTop(ghost, startY);
 
-        Control? hiddenRow = null;
-        if (teamContainer is not null && destinationVisible)
-        {
-            teamContainer.Opacity = 0;
-            hiddenRow = teamContainer;
-        }
-
-        var flight = new ActiveMoveUpAnimation(ghost, snapshot, hiddenRow);
+        var flight = new ActiveMoveUpAnimation(ghost, snapshot, request.TeamId);
+        if (teamContainer is not null)
+            flight.HideRow(teamContainer);
         _activeMoveUpAnimations.Add(flight);
 
         // Commit the start position before allowing Offset changes to animate.
@@ -934,7 +942,7 @@ public partial class PresentationStageView : UserControl
             presenter.Item = null;
             _moveUpPresenters.Push(presenter);
         }
-        if (flight.HiddenRow is { } row)
+        if (flight.HiddenRow is { } row && !_activeMoveUpAnimations.Any(other => ReferenceEquals(other.HiddenRow, row)))
             row.Opacity = 1;
         flight.Snapshot?.Dispose();
     }
@@ -1066,11 +1074,18 @@ public partial class PresentationStageView : UserControl
         return presenter;
     }
 
-    private sealed class ActiveMoveUpAnimation(Border overlayVisual, RenderTargetBitmap? snapshot, Control? hiddenRow)
+    private sealed class ActiveMoveUpAnimation(Border overlayVisual, RenderTargetBitmap? snapshot, string teamId)
     {
         public Border OverlayVisual { get; } = overlayVisual;
         public RenderTargetBitmap? Snapshot { get; } = snapshot;
-        public Control? HiddenRow { get; set; } = hiddenRow;
+        public string TeamId { get; } = teamId;
+        public Control? HiddenRow { get; set; }
         public IDisposable? Completion { get; set; }
+
+        public void HideRow(Control row)
+        {
+            row.Opacity = 0;
+            HiddenRow = row;
+        }
     }
 }
