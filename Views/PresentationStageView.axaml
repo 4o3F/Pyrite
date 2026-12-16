@@ -28,8 +28,8 @@
 					 ItemsSource="{Binding PreFreezeRows}">
 				<ListBox.ItemsPanel>
 					<ItemsPanelTemplate>
-						<!-- A nonzero cache realizes several rows at once at each cache boundary. -->
-						<VirtualizingStackPanel CacheLength="0" />
+						<!-- Keep the previous viewport populated while the presenter glides into place. -->
+						<VirtualizingStackPanel CacheLength="0.125" />
 					</ItemsPanelTemplate>
 				</ListBox.ItemsPanel>
 				<ListBox.Styles>
@@ -68,7 +68,10 @@
 				</ListBox.ItemContainerTheme>
 				<ListBox.ItemTemplate>
 					<DataTemplate x:DataType="vm:PreFreezeScoreboardRowViewModel">
-						<Grid ColumnDefinitions="70,110,*,120,140" >
+						<Grid ColumnDefinitions="70,110,*,120,140">
+							<Grid.CacheMode>
+								<BitmapCache SnapsToDevicePixels="True" EnableClearType="False" />
+							</Grid.CacheMode>
 							<TextBlock Grid.Column="0"
 									   Text="{Binding Rank}"
 									   FontSize="16"
@@ -141,6 +144,7 @@
 		</Grid>
 
 		<Grid x:Name="AwardOverlayRoot"
+			  CacheMode="BitmapCache"
 			  Grid.RowSpan="2"
 			  RowDefinitions="7*,3*"
 			  IsVisible="False"

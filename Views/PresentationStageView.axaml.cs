@@ -1,11 +1,14 @@
 using Avalonia;
+using Avalonia.Animation.Easings;
 using Avalonia.Controls;
-using Avalonia.Controls.Presenters;
 using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
+using Avalonia.Rendering.Composition;
+using Avalonia.Rendering.Composition.Animations;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using Pyrite.Services;
 using Pyrite.ViewModels;
 using System;
 using System.Collections.Generic;
@@ -23,12 +26,15 @@ public partial class PresentationStageView : UserControl
     private static readonly TimeSpan FocusScrollDuration = TimeSpan.FromMilliseconds(180);
     private static readonly TimeSpan AwardOverlayFadeDuration = TimeSpan.FromMilliseconds(260);
     private static readonly TimeSpan BatchAwardFadeDuration = TimeSpan.FromMilliseconds(350);
-    private const double DefaultRowFlyAnimationSeconds = 0.6;
-    private const double DefaultScrollAnimationSeconds = 0.4;
+    private static readonly CubicEaseOut ScrollEasing = new();
+    private static readonly CubicEaseInOut FadeEasing = new();
+    private static readonly LinearEasing FlyEasing = new();
 
     private INotifyPropertyChanged? _subscribedViewModel;
-    private DispatcherTimer? _scrollAnimationTimer;
-    private DispatcherTimer? _moveUpAnimationTimer;
+    private CompositionVisual? _focusPresenter;
+    private ScrollViewer? _focusScrollViewer;
+    private IDisposable? _focusScrollTimer;
+    private Vector _focusOffset;
     private DispatcherTimer? _awardOverlayFadeTimer;
     private DispatcherTimer? _batchAwardFadeTimer;
     private DispatcherTimer? _autoAdvanceTimer;
@@ -37,23 +43,14 @@ public partial class PresentationStageView : UserControl
     private ScrollViewer? _introScrollViewer;
     private PresentationStageViewModel? _introScrollViewModel;
     private long _introScrollStartTimestamp;
-    private ScrollViewer? _animatedScrollViewer;
-    private long _animationStartTimestamp;
-    private long _awardOverlayFadeStartTimestamp;
-    private long _batchAwardFadeStartTimestamp;
-    private double _animationStartOffsetY;
-    private double _animationTargetOffsetY;
-    private double _awardOverlayFadeStartOpacity;
-    private double _awardOverlayFadeTargetOpacity;
-    private double _batchAwardFadeStartOpacity;
-    private double _batchAwardFadeTargetOpacity;
     private PresentationStageViewModel? _batchAdvanceAfterFade;
     private bool _anchorRequestQueued;
     private bool _deferredRetryQueued;
     private bool _isAttachedToVisualTree;
     private long _lastHandledMoveUpRequestId;
     private readonly List<ActiveMoveUpAnimation> _activeMoveUpAnimations = [];
-    private readonly List<ActiveDownShiftAnimation> _activeDownShiftAnimations = [];
+    private readonly Stack<RecyclingContentPresenter> _moveUpPresenters = new();
+    private readonly Dictionary<Control, CompositionVisual> _shiftingRows = [];
 
     public PresentationStageView()
     {
@@ -70,6 +67,7 @@ public partial class PresentationStageView : UserControl
             RequestFocusedRowAnchor();
         };
         ScoreboardList.LayoutUpdated += (_, _) => TryStartIntroScroll();
+        ScoreboardList.ContainerClearing += OnContainerClearing;
     }
 
     private void OnKeyDown(object? sender, KeyEventArgs e)
@@ -149,6 +147,7 @@ public partial class PresentationStageView : UserControl
     private void OnAttachedToVisualTree(object? sender, VisualTreeAttachmentEventArgs e)
     {
         _isAttachedToVisualTree = true;
+        SetAwardOverlayVisibilityImmediate((DataContext as PresentationStageViewModel)?.IsAwardOverlayVisible ?? false);
         SetBatchAwardOverlayVisibilityImmediate((DataContext as PresentationStageViewModel)?.IsBatchAwardVisible ?? false);
         Focus();
         SyncViewportToViewModel();
@@ -162,7 +161,7 @@ public partial class PresentationStageView : UserControl
         _isAttachedToVisualTree = false;
         StopAutoAdvanceTimer();
         StopIntroScroll();
-        StopScrollAnimation();
+        DisableFocusScroll();
         StopAllMoveUpAnimations();
         StopAwardOverlayFadeAnimation();
         StopBatchAwardFadeAnimation();
@@ -172,7 +171,7 @@ public partial class PresentationStageView : UserControl
     {
         StopAutoAdvanceTimer();
         StopIntroScroll();
-        StopScrollAnimation();
+        DisableFocusScroll();
         StopAllMoveUpAnimations();
         _lastHandledMoveUpRequestId = 0;
 
@@ -217,13 +216,14 @@ public partial class PresentationStageView : UserControl
         if (scrollViewer is null || scrollViewer.Viewport.Height <= 0 || topLevel is null)
             return;
 
-        StopScrollAnimation();
+        DisableFocusScroll();
         scrollViewer.Offset = new Vector(scrollViewer.Offset.X, 0);
         _introScrollViewer = scrollViewer;
         _introScrollViewModel = vm;
         _introScrollStartTimestamp = Stopwatch.GetTimestamp();
         _introScrollElapsedSeconds = 0;
         _introScrollActive = true;
+        // The intro still advances the virtualized viewport on UI frames.
         topLevel.RequestAnimationFrame(OnIntroScrollFrame);
     }
 
@@ -257,8 +257,8 @@ public partial class PresentationStageView : UserControl
         _introScrollElapsedSeconds = elapsed;
         if (elapsed >= vm.IntroScrollSeconds)
         {
-            StopIntroScroll();
             vm.CompleteIntroScroll();
+            StopIntroScroll();
         }
         else if (TopLevel.GetTopLevel(this) is { } topLevel)
             topLevel.RequestAnimationFrame(OnIntroScrollFrame);
@@ -323,7 +323,7 @@ public partial class PresentationStageView : UserControl
                 StopIntroScroll();
             if (DataContext is not PresentationStageViewModel { IsStarted: true })
             {
-                StopScrollAnimation();
+                DisableFocusScroll();
                 StopAllMoveUpAnimations();
                 StopAwardOverlayFadeAnimation();
                 StopBatchAwardFadeAnimation();
@@ -468,6 +468,8 @@ public partial class PresentationStageView : UserControl
         }
 
         _lastHandledMoveUpRequestId = request.RequestId;
+        // The collection has moved, but realized containers still have their previous bounds.
+        PrepareDownShifts(request, TimeSpan.FromSeconds(vm.ScrollAnimationSeconds));
         Trace.WriteLine($"[MoveUpAnim] Accept request: id={request.RequestId}, team={request.TeamId}, from={request.FromIndex}, to={request.ToIndex}.");
         Dispatcher.UIThread.Post(
             () => TryStartMoveUpAnimation(request, allowDeferredRetry: true),
@@ -550,90 +552,157 @@ public partial class PresentationStageView : UserControl
             return;
         }
 
-        StartScrollAnimation(scrollViewer, targetOffsetY);
-    }
+        var travel = targetOffsetY - currentOffsetY;
+        var canGlide = _focusPresenter is null && CanGlideTo(targetOffsetY, travel, viewportHeight);
+        DisableFocusScroll();
 
-    private void StartScrollAnimation(ScrollViewer scrollViewer, double targetOffsetY)
-    {
-        var currentOffsetY = scrollViewer.Offset.Y;
-        if (Math.Abs(targetOffsetY - currentOffsetY) <= ScrollEpsilon)
+        _focusScrollViewer = scrollViewer;
+        _focusScrollViewer.PropertyChanged += OnFocusScrollChanged;
+        if (canGlide && ScoreboardList.Presenter is { } presenter &&
+            ElementComposition.GetElementVisual(presenter) is { } visual)
         {
+            _focusPresenter = visual;
+            visual.ImplicitAnimations = CreateOffsetAnimations(visual, FocusScrollDuration, ScrollEasing);
+            _focusScrollTimer = DispatcherTimer.RunOnce(DisableFocusScroll, FocusScrollDuration, DispatcherPriority.Render);
+            SetOffset(targetOffsetY);
             return;
         }
 
-        _animatedScrollViewer = scrollViewer;
-        _animationStartOffsetY = currentOffsetY;
-        _animationTargetOffsetY = targetOffsetY;
-        _animationStartTimestamp = Stopwatch.GetTimestamp();
-
-        if (_scrollAnimationTimer is null)
+        var startedAt = Stopwatch.GetTimestamp();
+        _focusScrollTimer = DispatcherTimer.Run(() =>
         {
-            _scrollAnimationTimer = new DispatcherTimer(
-                TimeSpan.FromMilliseconds(16),
-                DispatcherPriority.Render,
-                OnScrollAnimationTick);
-        }
+            var progress = Stopwatch.GetElapsedTime(startedAt) / FocusScrollDuration;
+            if (progress < 1)
+            {
+                SetOffset(currentOffsetY + travel * ScrollEasing.Ease(progress));
+                return true;
+            }
 
-        _scrollAnimationTimer.Stop();
-        _scrollAnimationTimer.Start();
+            SetOffset(targetOffsetY);
+            DisableFocusScroll();
+            return false;
+        }, TimeSpan.FromMilliseconds(16), DispatcherPriority.Render);
+
+        void SetOffset(double y)
+        {
+            _focusOffset = new Vector(scrollViewer.Offset.X, y);
+            scrollViewer.Offset = _focusOffset;
+        }
     }
 
-    private void OnScrollAnimationTick(object? sender, EventArgs e)
+    private bool CanGlideTo(double targetOffsetY, double travel, double viewportHeight)
     {
-        if (_animatedScrollViewer is null || _scrollAnimationTimer is null)
+        if (ScoreboardList.ItemsPanelRoot is not VirtualizingStackPanel panel ||
+            Math.Abs(travel) + 1 > viewportHeight * panel.CacheLength)
+            return false;
+
+        var edgeIndex = travel < 0 ? panel.FirstRealizedIndex : panel.LastRealizedIndex;
+        if (edgeIndex < 0 || ScoreboardList.ContainerFromIndex(edgeIndex) is not { } edge)
+            return false;
+
+        return travel < 0
+            ? edge.Bounds.Top <= targetOffsetY + ScrollEpsilon
+            : edge.Bounds.Bottom >= targetOffsetY + viewportHeight - ScrollEpsilon;
+    }
+
+    private void OnFocusScrollChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == ScrollViewer.OffsetProperty && _focusScrollViewer?.Offset != _focusOffset)
+            DisableFocusScroll();
+    }
+
+    private void DisableFocusScroll()
+    {
+        _focusScrollTimer?.Dispose();
+        _focusScrollTimer = null;
+        if (_focusScrollViewer is not null)
+            _focusScrollViewer.PropertyChanged -= OnFocusScrollChanged;
+        _focusScrollViewer = null;
+        if (_focusPresenter is not null)
+            _focusPresenter.ImplicitAnimations = null;
+        _focusPresenter = null;
+    }
+
+    private static ImplicitAnimationCollection CreateOffsetAnimations(
+        CompositionVisual visual, TimeSpan duration, Easing easing, Vector3D? start = null)
+    {
+        var animation = visual.Compositor.CreateVector3DKeyFrameAnimation();
+        animation.Target = nameof(CompositionVisual.Offset);
+        animation.Duration = duration;
+        if (start is { } origin)
+            animation.InsertKeyFrame(0, origin);
+        animation.InsertExpressionKeyFrame(1, "this.FinalValue", easing);
+        var animations = visual.Compositor.CreateImplicitAnimationCollection();
+        animations[animation.Target] = animation;
+        return animations;
+    }
+
+    private void PrepareDownShifts(MoveUpAnimationRequest request, TimeSpan duration)
+    {
+        ImplicitAnimationCollection? animations = null;
+        var shifted = new List<Control>();
+        foreach (var row in ScoreboardList.GetRealizedContainers())
         {
-            StopScrollAnimation();
+            if (row.DataContext is not PreFreezeScoreboardRowViewModel team)
+                continue;
+            if (team.TeamId == request.TeamId)
+            {
+                // A row still shifting from a previous move must now follow its ghost.
+                if (_shiftingRows.Remove(row, out var previous))
+                    CancelDownShift(previous);
+                continue;
+            }
+
+            var index = ScoreboardList.IndexFromContainer(row);
+            if (index <= request.ToIndex || index > request.FromIndex ||
+                ElementComposition.GetElementVisual(row) is not { } visual)
+                continue;
+
+            animations ??= CreateOffsetAnimations(visual, duration, ScrollEasing);
+            visual.ImplicitAnimations = animations;
+            _shiftingRows[row] = visual;
+            shifted.Add(row);
+        }
+
+        if (shifted.Count == 0)
             return;
-        }
 
-        var progress = ComputeAnimationProgress(_animationStartTimestamp, FocusScrollDuration.TotalSeconds);
-        var eased = EaseOutCubic(progress);
-        var nextOffsetY = _animationStartOffsetY +
-                          ((_animationTargetOffsetY - _animationStartOffsetY) * eased);
-        _animatedScrollViewer.Offset = new Vector(_animatedScrollViewer.Offset.X, nextOffsetY);
-
-        if (progress >= 1)
+        DispatcherTimer.RunOnce(() =>
         {
-            _animatedScrollViewer.Offset = new Vector(_animatedScrollViewer.Offset.X, _animationTargetOffsetY);
-            StopScrollAnimation();
-        }
+            foreach (var row in shifted)
+            {
+                // A later resort may already have started another shift on this row.
+                if (_shiftingRows.TryGetValue(row, out var visual) && ReferenceEquals(visual.ImplicitAnimations, animations))
+                {
+                    visual.ImplicitAnimations = null;
+                    _shiftingRows.Remove(row);
+                }
+            }
+        }, duration, DispatcherPriority.Render);
     }
 
-    private void StopScrollAnimation()
+    private void OnContainerClearing(object? sender, ContainerClearingEventArgs e)
     {
-        if (_scrollAnimationTimer is not null)
+        if (_shiftingRows.Remove(e.Container, out var visual))
+            CancelDownShift(visual);
+
+        foreach (var flight in _activeMoveUpAnimations)
         {
-            _scrollAnimationTimer.Stop();
+            if (!ReferenceEquals(flight.HiddenRow, e.Container))
+                continue;
+            e.Container.Opacity = 1;
+            flight.HiddenRow = null;
         }
-
-        _animatedScrollViewer = null;
     }
 
-    private static double EaseOutCubic(double t)
+    private static void CancelDownShift(CompositionVisual visual)
     {
-        var oneMinusT = 1 - t;
-        return 1 - (oneMinusT * oneMinusT * oneMinusT);
-    }
-
-    private static double EaseInOutCubic(double t)
-    {
-        return t < 0.5
-            ? 4 * t * t * t
-            : 1 - Math.Pow(-2 * t + 2, 3) / 2;
-    }
-
-    private static double ComputeAnimationProgress(long startTimestamp, double durationSeconds)
-    {
-        return ComputeAnimationProgress(
-            Stopwatch.GetTimestamp(),
-            startTimestamp,
-            durationSeconds);
-    }
-
-    private static double ComputeAnimationProgress(long nowTimestamp, long startTimestamp, double durationSeconds)
-    {
-        var elapsedSeconds = (nowTimestamp - startTimestamp) / (double)Stopwatch.Frequency;
-        return Math.Clamp(elapsedSeconds / Math.Max(0.001, durationSeconds), 0, 1);
+        visual.ImplicitAnimations = null;
+        // A reused container can have the same target bounds, so force the previous shift to finish.
+        var reset = visual.Compositor.CreateVector3DKeyFrameAnimation();
+        reset.Duration = TimeSpan.FromMilliseconds(1);
+        reset.InsertKeyFrame(1, visual.Offset);
+        visual.StartAnimation(nameof(CompositionVisual.Offset), reset);
     }
 
     private void TryStartMoveUpAnimation(MoveUpAnimationRequest request, bool allowDeferredRetry)
@@ -754,7 +823,8 @@ public partial class PresentationStageView : UserControl
         var effectiveTargetY = destinationVisible ? destinationY : viewportTopInOverlay.Value.Y;
         var visualTargetY = destinationVisible ? destinationY : (effectiveTargetY - rowHeight);
         var effectiveDistance = Math.Abs(effectiveTargetY - startY);
-        var rowFlyDurationSeconds = GetRowFlyAnimationSeconds();
+        var rowFlyDurationSeconds = vm.RowFlyAnimationSeconds;
+        var duration = TimeSpan.FromSeconds(rowFlyDurationSeconds);
         var durationMs = rowFlyDurationSeconds * 1000.0;
         var derivedSpeed = effectiveDistance / rowFlyDurationSeconds;
         Trace.WriteLine(
@@ -785,7 +855,7 @@ public partial class PresentationStageView : UserControl
         }
         else if (teamIndex >= 0 && teamIndex < vm.PreFreezeRows.Count)
         {
-            var presenter = CreateMoveUpOverlayPresenter(vm.PreFreezeRows[teamIndex], rowWidth, rowHeight);
+            var presenter = CreateMoveUpOverlayPresenter(vm.PreFreezeRows[teamIndex], rowWidth, rowHeight, out _);
             if (presenter is null)
             {
                 Trace.WriteLine("[MoveUpAnim] Abort: failed to create data-template overlay presenter.");
@@ -793,7 +863,6 @@ public partial class PresentationStageView : UserControl
             }
 
             overlayVisual = presenter;
-            Trace.WriteLine("[MoveUpAnim] Overlay visual uses live data-template presenter fallback.");
         }
         else
         {
@@ -801,11 +870,16 @@ public partial class PresentationStageView : UserControl
             return;
         }
 
-        overlayVisual.ZIndex = 2000;
-        overlayVisual.IsHitTestVisible = false;
-        Canvas.SetLeft(overlayVisual, destinationX);
-        Canvas.SetTop(overlayVisual, startY);
-        MoveUpOverlay.Children.Add(overlayVisual);
+        // Transparent cells in a snapshot should not expose the text of the row underneath.
+        var ghost = new Border
+        {
+            Background = ScoreboardList.Background,
+            Child = overlayVisual,
+            ZIndex = 2000,
+            IsHitTestVisible = false
+        };
+        Canvas.SetLeft(ghost, destinationX);
+        Canvas.SetTop(ghost, startY);
 
         Control? hiddenRow = null;
         if (teamContainer is not null && destinationVisible)
@@ -814,202 +888,95 @@ public partial class PresentationStageView : UserControl
             hiddenRow = teamContainer;
         }
 
-        _activeMoveUpAnimations.Add(new ActiveMoveUpAnimation(
-            overlayVisual,
-            snapshot,
-            hiddenRow,
-            startY,
-            visualTargetY,
-            Stopwatch.GetTimestamp(),
-            Math.Max(0.001, durationMs / 1000.0)));
-        Trace.WriteLine($"[MoveUpAnim] Animation queued: id={request.RequestId}, hiddenRow={hiddenRow is not null}, activeCount={_activeMoveUpAnimations.Count}.");
+        var flight = new ActiveMoveUpAnimation(ghost, snapshot, hiddenRow);
+        _activeMoveUpAnimations.Add(flight);
 
-        QueueDownShiftAnimations(request, rowHeight);
-        EnsureMoveUpAnimationTimerRunning();
-    }
-
-    private void QueueDownShiftAnimations(MoveUpAnimationRequest request, double rowHeight)
-    {
-        if (rowHeight <= 0)
+        // Commit the start position before allowing Offset changes to animate.
+        ghost.Loaded += (_, _) =>
         {
-            return;
-        }
-
-        var startIndex = Math.Max(0, request.ToIndex + 1);
-        var endIndex = Math.Min(request.FromIndex, ScoreboardList.ItemCount - 1);
-        var timestamp = Stopwatch.GetTimestamp();
-        for (var i = startIndex; i <= endIndex; i++)
-        {
-            var row = ScoreboardList.ContainerFromIndex(i) as Control;
-            if (row is null)
+            TopLevel.GetTopLevel(this)?.RequestAnimationFrame(_ =>
             {
-                continue;
-            }
+                if (!_activeMoveUpAnimations.Contains(flight))
+                    return;
 
-            var translate = row.RenderTransform as TranslateTransform;
-            if (translate is null)
-            {
-                translate = new TranslateTransform();
-                row.RenderTransform = translate;
-            }
-
-            RemoveExistingDownShiftForRow(row);
-            translate.Y = -rowHeight;
-            _activeDownShiftAnimations.Add(new ActiveDownShiftAnimation(
-                row,
-                translate,
-                -rowHeight,
-                0,
-                timestamp,
-                GetScrollAnimationSeconds()));
-        }
-
-        if (endIndex >= startIndex)
-        {
-            Trace.WriteLine($"[MoveUpAnim] Down-shift queued for visible rows in index range [{startIndex}, {endIndex}], active={_activeDownShiftAnimations.Count}.");
-        }
-    }
-
-    private void EnsureMoveUpAnimationTimerRunning()
-    {
-        if (_moveUpAnimationTimer is null)
-        {
-            _moveUpAnimationTimer = new DispatcherTimer(
-                TimeSpan.FromMilliseconds(16),
-                DispatcherPriority.Render,
-                OnMoveUpAnimationTick);
-        }
-
-        if (!_moveUpAnimationTimer.IsEnabled)
-        {
-            _moveUpAnimationTimer.Start();
-            Trace.WriteLine("[MoveUpAnim] Timer started.");
-        }
-    }
-
-    private void OnMoveUpAnimationTick(object? sender, EventArgs e)
-    {
-        if (_activeMoveUpAnimations.Count == 0 && _activeDownShiftAnimations.Count == 0)
-        {
-            StopMoveUpAnimationTimer();
-            Trace.WriteLine("[MoveUpAnim] Tick with no active animations.");
-            return;
-        }
-
-        var now = Stopwatch.GetTimestamp();
-        for (var i = _activeMoveUpAnimations.Count - 1; i >= 0; i--)
-        {
-            var animation = _activeMoveUpAnimations[i];
-            var progress = ComputeAnimationProgress(now, animation.StartTimestamp, animation.DurationSeconds);
-            var eased = progress;
-            var currentY = animation.StartY + ((animation.TargetY - animation.StartY) * eased);
-            Canvas.SetTop(animation.OverlayVisual, currentY);
-
-            if (progress >= 1)
-            {
-                CompleteMoveUpAnimation(animation);
-                _activeMoveUpAnimations.RemoveAt(i);
-                Trace.WriteLine($"[MoveUpAnim] Animation completed. Remaining={_activeMoveUpAnimations.Count}.");
-            }
-        }
-
-        for (var i = _activeDownShiftAnimations.Count - 1; i >= 0; i--)
-        {
-            var animation = _activeDownShiftAnimations[i];
-            var progress = ComputeAnimationProgress(now, animation.StartTimestamp, animation.DurationSeconds);
-            var eased = EaseOutCubic(progress);
-            animation.Transform.Y = animation.StartY + ((animation.TargetY - animation.StartY) * eased);
-
-            if (progress >= 1)
-            {
-                animation.Transform.Y = 0;
-                _activeDownShiftAnimations.RemoveAt(i);
-            }
-        }
-
-        if (_activeMoveUpAnimations.Count == 0 && _activeDownShiftAnimations.Count == 0)
-        {
-            StopMoveUpAnimationTimer();
-        }
+                if (ElementComposition.GetElementVisual(ghost) is { } visual)
+                {
+                    visual.ImplicitAnimations = CreateOffsetAnimations(visual, duration, FlyEasing,
+                        new Vector3D(destinationX, startY, 0));
+                }
+                Canvas.SetTop(ghost, visualTargetY);
+                flight.Completion = DispatcherTimer.RunOnce(
+                    () => CompleteMoveUpAnimation(flight), duration, DispatcherPriority.Render);
+            });
+        };
+        MoveUpOverlay.Children.Add(ghost);
     }
 
     private void StopAllMoveUpAnimations()
     {
-        Trace.WriteLine($"[MoveUpAnim] StopAllMoveUpAnimations activeMoveUp={_activeMoveUpAnimations.Count}, activeDownShift={_activeDownShiftAnimations.Count}.");
-        for (var i = _activeMoveUpAnimations.Count - 1; i >= 0; i--)
-        {
-            CompleteMoveUpAnimation(_activeMoveUpAnimations[i]);
-        }
+        while (_activeMoveUpAnimations.Count > 0)
+            CompleteMoveUpAnimation(_activeMoveUpAnimations[^1]);
+        _moveUpPresenters.Clear();
 
-        _activeMoveUpAnimations.Clear();
-        for (var i = _activeDownShiftAnimations.Count - 1; i >= 0; i--)
-        {
-            _activeDownShiftAnimations[i].Transform.Y = 0;
-        }
-        _activeDownShiftAnimations.Clear();
-        StopMoveUpAnimationTimer();
+        foreach (var visual in _shiftingRows.Values)
+            CancelDownShift(visual);
+        _shiftingRows.Clear();
     }
 
-    private void StopMoveUpAnimationTimer()
+    private void CompleteMoveUpAnimation(ActiveMoveUpAnimation flight)
     {
-        if (_moveUpAnimationTimer is not null)
+        flight.Completion?.Dispose();
+        _activeMoveUpAnimations.Remove(flight);
+        MoveUpOverlay.Children.Remove(flight.OverlayVisual);
+        if (flight.OverlayVisual.Child is RecyclingContentPresenter presenter)
         {
-            _moveUpAnimationTimer.Stop();
-            Trace.WriteLine("[MoveUpAnim] Timer stopped.");
+            flight.OverlayVisual.Child = null;
+            presenter.Item = null;
+            _moveUpPresenters.Push(presenter);
         }
+        if (flight.HiddenRow is { } row)
+            row.Opacity = 1;
+        flight.Snapshot?.Dispose();
+    }
+
+    private static DispatcherTimer FadeOverlay(Control overlay, bool visible, TimeSpan duration,
+        Action onCompleted)
+    {
+        var startOpacity = overlay.Opacity;
+        var targetOpacity = visible ? 1.0 : 0.0;
+        var startedAt = Stopwatch.GetTimestamp();
+        if (visible)
+            overlay.IsVisible = true;
+
+        var timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
+        timer.Tick += (_, _) =>
+        {
+            var progress = Stopwatch.GetElapsedTime(startedAt) / duration;
+            if (progress < 1)
+            {
+                overlay.Opacity = startOpacity + (targetOpacity - startOpacity) * FadeEasing.Ease(progress);
+                return;
+            }
+
+            overlay.Opacity = targetOpacity;
+            overlay.IsVisible = visible;
+            timer.Stop();
+            onCompleted();
+        };
+        timer.Start();
+        return timer;
     }
 
     private void AnimateAwardOverlayVisibility(bool visible)
     {
-        _awardOverlayFadeStartOpacity = AwardOverlayRoot.Opacity;
-        _awardOverlayFadeTargetOpacity = visible ? 1 : 0;
-        _awardOverlayFadeStartTimestamp = Stopwatch.GetTimestamp();
-
-        if (visible)
-        {
-            AwardOverlayRoot.IsVisible = true;
-        }
-
-        if (_awardOverlayFadeTimer is null)
-        {
-            _awardOverlayFadeTimer = new DispatcherTimer(
-                TimeSpan.FromMilliseconds(16),
-                DispatcherPriority.Render,
-                OnAwardOverlayFadeTick);
-        }
-
-        _awardOverlayFadeTimer.Stop();
-        _awardOverlayFadeTimer.Start();
-    }
-
-    private void OnAwardOverlayFadeTick(object? sender, EventArgs e)
-    {
-        if (_awardOverlayFadeTimer is null)
-        {
-            return;
-        }
-
-        var progress = ComputeAnimationProgress(_awardOverlayFadeStartTimestamp, AwardOverlayFadeDuration.TotalSeconds);
-        var eased = EaseInOutCubic(progress);
-        AwardOverlayRoot.Opacity =
-            _awardOverlayFadeStartOpacity + ((_awardOverlayFadeTargetOpacity - _awardOverlayFadeStartOpacity) * eased);
-
-        if (progress >= 1)
-        {
-            AwardOverlayRoot.Opacity = _awardOverlayFadeTargetOpacity;
-            AwardOverlayRoot.IsVisible = _awardOverlayFadeTargetOpacity > 0;
-            _awardOverlayFadeTimer.Stop();
-            // Give the fully visible award page its own complete display interval.
-            ResetAutoAdvanceTimer();
-        }
+        StopAwardOverlayFadeAnimation();
+        _awardOverlayFadeTimer = FadeOverlay(AwardOverlayRoot, visible, AwardOverlayFadeDuration,
+            ResetAutoAdvanceTimer);
     }
 
     private void StopAwardOverlayFadeAnimation()
     {
-        if (_awardOverlayFadeTimer is not null)
-        {
-            _awardOverlayFadeTimer.Stop();
-        }
+        _awardOverlayFadeTimer?.Stop();
     }
 
     private void SetAwardOverlayVisibilityImmediate(bool visible)
@@ -1021,41 +988,16 @@ public partial class PresentationStageView : UserControl
 
     private void AnimateBatchAwardOverlayVisibility(bool visible)
     {
-        _batchAwardFadeStartOpacity = BatchAwardOverlayRoot.Opacity;
-        _batchAwardFadeTargetOpacity = visible ? 1 : 0;
-        _batchAwardFadeStartTimestamp = Stopwatch.GetTimestamp();
+        _batchAwardFadeTimer?.Stop();
         if (visible)
-        {
             _batchAdvanceAfterFade = null;
-            BatchAwardOverlayRoot.IsVisible = true;
-        }
 
-        if (_batchAwardFadeTimer is null)
-        {
-            _batchAwardFadeTimer = new DispatcherTimer(DispatcherPriority.Render)
-            {
-                Interval = TimeSpan.FromMilliseconds(16)
-            };
-            _batchAwardFadeTimer.Tick += OnBatchAwardFadeTick;
-        }
-
-        _batchAwardFadeTimer.Stop();
-        _batchAwardFadeTimer.Start();
+        _batchAwardFadeTimer = FadeOverlay(BatchAwardOverlayRoot, visible, BatchAwardFadeDuration,
+            CompleteBatchAwardFade);
     }
 
-    private void OnBatchAwardFadeTick(object? sender, EventArgs e)
+    private void CompleteBatchAwardFade()
     {
-        if (_batchAwardFadeTimer?.IsEnabled != true)
-            return;
-
-        var progress = ComputeAnimationProgress(_batchAwardFadeStartTimestamp, BatchAwardFadeDuration.TotalSeconds);
-        BatchAwardOverlayRoot.Opacity = _batchAwardFadeStartOpacity +
-            ((_batchAwardFadeTargetOpacity - _batchAwardFadeStartOpacity) * EaseInOutCubic(progress));
-        if (progress < 1)
-            return;
-
-        BatchAwardOverlayRoot.Opacity = _batchAwardFadeTargetOpacity;
-        BatchAwardOverlayRoot.IsVisible = _batchAwardFadeTargetOpacity > 0;
         var advanceAfterFade = _batchAdvanceAfterFade;
         StopBatchAwardFadeAnimation();
 
@@ -1080,32 +1022,6 @@ public partial class PresentationStageView : UserControl
         BatchAwardOverlayRoot.Opacity = visible ? 1 : 0;
     }
 
-    private void CompleteMoveUpAnimation(ActiveMoveUpAnimation animation)
-    {
-        if (MoveUpOverlay.Children.Contains(animation.OverlayVisual))
-        {
-            MoveUpOverlay.Children.Remove(animation.OverlayVisual);
-        }
-
-        if (animation.HiddenRow is not null)
-        {
-            animation.HiddenRow.Opacity = 1;
-        }
-        animation.Snapshot?.Dispose();
-    }
-
-    private void RemoveExistingDownShiftForRow(Control row)
-    {
-        for (var i = _activeDownShiftAnimations.Count - 1; i >= 0; i--)
-        {
-            if (ReferenceEquals(_activeDownShiftAnimations[i].Row, row))
-            {
-                _activeDownShiftAnimations[i].Transform.Y = 0;
-                _activeDownShiftAnimations.RemoveAt(i);
-            }
-        }
-    }
-
     private static RenderTargetBitmap? CreateRowSnapshot(Control source, double rowWidth, double rowHeight)
     {
         var pixelWidth = Math.Max(1, (int)Math.Ceiling(rowWidth));
@@ -1124,25 +1040,25 @@ public partial class PresentationStageView : UserControl
         }
     }
 
-    private ContentPresenter? CreateMoveUpOverlayPresenter(
+    private RecyclingContentPresenter? CreateMoveUpOverlayPresenter(
         PreFreezeScoreboardRowViewModel rowData,
         double rowWidth,
-        double rowHeight)
+        double rowHeight,
+        out bool reused)
     {
-        if (ScoreboardList.ItemTemplate is null)
+        reused = false;
+        if (ScoreboardList.ItemTemplate is not { } template)
         {
             return null;
         }
 
-        var presenter = new ContentPresenter
-        {
-            Content = rowData,
-            ContentTemplate = ScoreboardList.ItemTemplate,
-            Width = rowWidth,
-            Height = rowHeight,
-            IsHitTestVisible = false
-        };
-
+        reused = _moveUpPresenters.TryPop(out var presenter);
+        presenter ??= new RecyclingContentPresenter { IsHitTestVisible = false };
+        presenter.Item = rowData;
+        presenter.ItemTemplate = template;
+        presenter.Width = rowWidth;
+        presenter.Height = rowHeight;
+        Trace.WriteLine($"[MoveUpAnim] Overlay visual uses live data-template presenter fallback. Reused={reused}.");
         presenter.Measure(new Size(rowWidth, rowHeight));
         presenter.Arrange(new Rect(0, 0, rowWidth, rowHeight));
         presenter.UpdateLayout();
@@ -1150,40 +1066,11 @@ public partial class PresentationStageView : UserControl
         return presenter;
     }
 
-    private double GetRowFlyAnimationSeconds()
+    private sealed class ActiveMoveUpAnimation(Border overlayVisual, RenderTargetBitmap? snapshot, Control? hiddenRow)
     {
-        if (DataContext is PresentationStageViewModel vm)
-        {
-            return Math.Max(0.01, vm.RowFlyAnimationSeconds);
-        }
-
-        return DefaultRowFlyAnimationSeconds;
+        public Border OverlayVisual { get; } = overlayVisual;
+        public RenderTargetBitmap? Snapshot { get; } = snapshot;
+        public Control? HiddenRow { get; set; } = hiddenRow;
+        public IDisposable? Completion { get; set; }
     }
-
-    private double GetScrollAnimationSeconds()
-    {
-        if (DataContext is PresentationStageViewModel vm)
-        {
-            return Math.Max(0.01, vm.ScrollAnimationSeconds);
-        }
-
-        return DefaultScrollAnimationSeconds;
-    }
-
-    private sealed record ActiveMoveUpAnimation(
-        Control OverlayVisual,
-        RenderTargetBitmap? Snapshot,
-        Control? HiddenRow,
-        double StartY,
-        double TargetY,
-        long StartTimestamp,
-        double DurationSeconds);
-
-    private sealed record ActiveDownShiftAnimation(
-        Control Row,
-        TranslateTransform Transform,
-        double StartY,
-        double TargetY,
-        long StartTimestamp,
-        double DurationSeconds);
 }

@@ -21,17 +21,17 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="Avalonia" Version="11.3.22" />
-		<PackageReference Include="Avalonia.Desktop" Version="11.3.22" />
-		<PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.22" />
-		<!--Condition below is needed to remove Avalonia.Diagnostics package from build output in Release configuration.-->
-		<PackageReference Include="Avalonia.Diagnostics" Version="11.3.22">
-			<IncludeAssets Condition="'$(Configuration)' != 'Debug'">None</IncludeAssets>
-			<PrivateAssets Condition="'$(Configuration)' != 'Debug'">All</PrivateAssets>
-		</PackageReference>
+		<PackageReference Include="Avalonia" Version="12.2.1" />
+		<PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+		<PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
 		<PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
 		<PackageReference Include="Tomlyn" Version="0.20.0" />
-		<PackageReference Include="HotAvalonia" Version="3.*" PrivateAssets="All" Publish="True" />
+	</ItemGroup>
+
+	<ItemGroup Condition="'$(Configuration)' == 'Debug'">
+		<PackageReference Include="AvaloniaUI.DiagnosticsSupport" Version="2.2.3" />
+		<PackageReference Include="Avalonia.Markup.Xaml.Loader" Version="12.2.1" PrivateAssets="All" Publish="True" />
+		<PackageReference Include="HotAvalonia" Version="3.1.5" PrivateAssets="All" Publish="True" />
 	</ItemGroup>
 
 	<!-- Remove comment for AOT publish
@@ -45,4 +45,5 @@
 		<NativeLibrary Include="Native\av_libglesv2.lib" Condition="$(RuntimeIdentifier.StartsWith('win'))" />
 	</ItemGroup>
 	-->
+
 </Project>

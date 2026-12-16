@@ -48,6 +48,7 @@ internal sealed class Program
     {
         return AppBuilder.Configure<App>()
             .UsePlatformDetect()
+            .With(new SkiaOptions { MaxGpuResourceSizeBytes = 128L * 1024 * 1024 })
             .With(new FontManagerOptions
             {
                 DefaultFamilyName = "fonts:app#Noto Sans CJK SC"

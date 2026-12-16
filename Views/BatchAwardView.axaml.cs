@@ -1,31 +1,27 @@
 using Avalonia;
+using Avalonia.Animation.Easings;
 using Avalonia.Controls;
-using Avalonia.Media;
+using Avalonia.Layout;
+using Avalonia.Rendering.Composition;
+using Avalonia.Rendering.Composition.Animations;
 using Avalonia.Threading;
+using Pyrite.Services;
 using Pyrite.ViewModels;
 using System;
-using System.Diagnostics;
 
 namespace Pyrite.Views;
 
 public partial class BatchAwardView : UserControl
 {
-    private const double NameScrollStartDelaySeconds = 2;
-    private readonly TranslateTransform _nameScrollTransform = new();
-    private readonly Stopwatch _nameScrollClock = new();
-    private readonly DispatcherTimer _nameScrollTimer;
+    private static readonly TimeSpan NameScrollStartDelay = TimeSpan.FromSeconds(2);
+    private CompositionVisual? _nameVisual;
     private bool _isAttachedToVisualTree;
     private double _nameLoopHeight;
+    private int _scrollVersion;
 
     public BatchAwardView()
     {
         InitializeComponent();
-        NamesStrip.RenderTransform = _nameScrollTransform;
-        _nameScrollTimer = new DispatcherTimer(DispatcherPriority.Render)
-        {
-            Interval = TimeSpan.FromMilliseconds(16)
-        };
-        _nameScrollTimer.Tick += OnNameScrollTick;
         DataContextChanged += (_, _) =>
         {
             UpdateCanvasWidth();
@@ -73,7 +69,7 @@ public partial class BatchAwardView : UserControl
 
     private void UpdateNameScrolling()
     {
-        if (!_isAttachedToVisualTree || !IsEffectivelyVisible || DataContext is not BatchAwardViewModel)
+        if (!_isAttachedToVisualTree || !IsEffectivelyVisible || DataContext is not BatchAwardViewModel batchAward)
         {
             ResetNameScrolling();
             return;
@@ -90,42 +86,56 @@ public partial class BatchAwardView : UserControl
         if (contentHeight <= viewportHeight + 0.5)
         {
             ResetNameScrolling();
-            _nameScrollTransform.Y = Math.Max(0, (viewportHeight - contentHeight) / 2);
+            NamesStrip.VerticalAlignment = VerticalAlignment.Center;
             return;
         }
 
+        NamesStrip.VerticalAlignment = VerticalAlignment.Top;
         RepeatedBatchNames.IsVisible = true;
-        if (!_nameScrollTimer.IsEnabled || Math.Abs(_nameLoopHeight - contentHeight) > 0.5)
+        if (Math.Abs(_nameLoopHeight - contentHeight) <= 0.5)
+            return;
+
+        StopNameAnimation();
+        _nameLoopHeight = contentHeight;
+        var version = _scrollVersion;
+        TopLevel.GetTopLevel(this)?.RequestAnimationFrame(_ =>
         {
-            _nameLoopHeight = contentHeight;
-            _nameScrollTransform.Y = 0;
-            _nameScrollClock.Restart();
-            _nameScrollTimer.Start();
-        }
+            if (version != _scrollVersion || !IsEffectivelyVisible || !ReferenceEquals(DataContext, batchAward) ||
+                ElementComposition.GetElementVisual(NamesStrip) is not { } visual)
+                return;
+
+            _nameVisual = visual;
+            var cycle = TimeSpan.FromSeconds(batchAward.NameScrollCycleSeconds);
+            var origin = new Vector3D(NamesStrip.Bounds.X, NamesStrip.Bounds.Y, 0);
+            var animation = visual.Compositor.CreateVector3DKeyFrameAnimation();
+            animation.Duration = cycle;
+            animation.DelayTime = NameScrollStartDelay;
+            animation.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
+            animation.IterationBehavior = AnimationIterationBehavior.Forever;
+            animation.InsertKeyFrame(0, origin);
+            animation.InsertKeyFrame(1, origin - new Vector3D(0, _nameLoopHeight, 0), new LinearEasing());
+            visual.StartAnimation(nameof(CompositionVisual.Offset), animation);
+        });
     }
 
-    private void OnNameScrollTick(object? sender, EventArgs e)
+    private void StopNameAnimation()
     {
-        if (!_isAttachedToVisualTree || !IsEffectivelyVisible ||
-            DataContext is not BatchAwardViewModel batchAward || _nameLoopHeight <= 0)
-        {
-            ResetNameScrolling();
+        _scrollVersion++;
+        if (_nameVisual is not { } visual)
             return;
-        }
 
-        var elapsed = Math.Max(0, _nameScrollClock.Elapsed.TotalSeconds - NameScrollStartDelaySeconds);
-        // One measured copy includes wrapped names, dividers and spacing, but not the repeated copy.
-        var scrollSpeed = _nameLoopHeight / batchAward.NameScrollCycleSeconds;
-        var elapsedInCycle = elapsed % batchAward.NameScrollCycleSeconds;
-        _nameScrollTransform.Y = -elapsedInCycle * scrollSpeed;
+        var reset = visual.Compositor.CreateVector3DKeyFrameAnimation();
+        reset.Duration = TimeSpan.FromMilliseconds(1);
+        reset.InsertKeyFrame(1, visual.Offset);
+        visual.StartAnimation(nameof(CompositionVisual.Offset), reset);
+        _nameVisual = null;
     }
 
     private void ResetNameScrolling()
     {
-        _nameScrollTimer.Stop();
-        _nameScrollClock.Reset();
+        if (_nameLoopHeight > 0)
+            StopNameAnimation();
         _nameLoopHeight = 0;
-        _nameScrollTransform.Y = 0;
         RepeatedBatchNames.IsVisible = false;
     }
 }

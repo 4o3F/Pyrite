@@ -41,12 +41,12 @@ public sealed class PresentationConfig
             config.RowsPerPage = (int)rows;
 
         if (table.TryGetValue("scroll_animation_seconds", out var scroll))
-            config.ScrollAnimationSeconds = ConvertToFloat(scroll, config.ScrollAnimationSeconds);
+            config.ScrollAnimationSeconds = NormalizeAnimationDuration(scroll, config.ScrollAnimationSeconds);
 
         if (table.TryGetValue("row_fly_animation_seconds", out var rowFly))
-            config.RowFlyAnimationSeconds = ConvertToFloat(rowFly, config.RowFlyAnimationSeconds);
+            config.RowFlyAnimationSeconds = NormalizeAnimationDuration(rowFly, config.RowFlyAnimationSeconds);
         else if (table.TryGetValue("row_move_animation_seconds", out var rowMove))
-            config.RowFlyAnimationSeconds = ConvertToFloat(rowMove, config.RowFlyAnimationSeconds);
+            config.RowFlyAnimationSeconds = NormalizeAnimationDuration(rowMove, config.RowFlyAnimationSeconds);
 
         if (table.TryGetValue("logo_extension", out var logoExtension) && logoExtension is string logo)
             config.LogoExtension = logo;
@@ -100,6 +100,12 @@ public sealed class PresentationConfig
         }
 
         return config;
+    }
+
+    private static float NormalizeAnimationDuration(object value, float fallback)
+    {
+        var seconds = ConvertToFloat(value, fallback);
+        return float.IsNaN(seconds) ? fallback : Math.Clamp(seconds, 0f, 10f);
     }
 
     private static float NormalizeDuration(float value, float fallback)
